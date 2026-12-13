@@ -9,6 +9,7 @@ Reuses the encrypted server from ../clipsend.py. Built into ClipSend.exe by CI.
 """
 import asyncio
 import ctypes
+import logging
 import ctypes.wintypes as wt
 import sys
 import threading
@@ -37,6 +38,8 @@ HOTKEY_SEND_SELECTION, HOTKEY_SEND_CLIPBOARD = 1, 2
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 FIRST_RUN_FLAG = Path.home() / ".config" / "clipsend" / "windows-setup-done"
+LOG_FILE = Path.home() / ".config" / "clipsend" / "windows.log"
+log = logging.getLogger("clipsend")
 
 icon: pystray.Icon | None = None
 phones_connected = 0
@@ -166,9 +169,17 @@ def send_clipboard() -> None:
 
 def hotkey_loop() -> None:
     """RegisterHotKey delivers WM_HOTKEY to the thread that registered it."""
+    try:
+        _hotkey_loop()
+    except Exception:
+        log.exception("hotkey loop crashed")
+
+
+def _hotkey_loop() -> None:
     ok_c = user32.RegisterHotKey(None, HOTKEY_SEND_SELECTION, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_C)
     ok_x = user32.RegisterHotKey(None, HOTKEY_SEND_CLIPBOARD, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_X)
     taken = [k for k, ok in (("Ctrl+Alt+C", ok_c), ("Ctrl+Alt+X", ok_x)) if not ok]
+    log.info("hotkeys registered: C=%s X=%s", bool(ok_c), bool(ok_x))
     if taken:
         notify(f"{' and '.join(taken)} is already used by another app")
     msg = wt.MSG()
@@ -236,13 +247,30 @@ def build_menu() -> pystray.Menu:
 
 
 def run_server() -> None:
+    log.info("starting server")
     try:
         asyncio.run(core.serve())
     except OSError:
+        log.exception("server could not start")
         notify("ClipSend couldn't start: another copy may already be running")
+    except Exception:
+        log.exception("server crashed")
 
 
 def main() -> None:
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=LOG_FILE, level=logging.INFO, encoding="utf-8",
+                        format="%(asctime)s %(levelname)s %(message)s")
+    sys.excepthook = lambda *exc: log.error("uncaught error", exc_info=exc)
+    log.info("ClipSend for Windows starting")
+    try:
+        _main()
+    except Exception:
+        log.exception("ClipSend stopped with an error")
+        raise
+
+
+def _main() -> None:
     global icon
     # Only one copy at a time (both would need the same ports).
     kernel32.CreateMutexW(None, False, "Local\\ClipSendSingleInstance")
@@ -272,7 +300,9 @@ def main() -> None:
             notify("ClipSend is running in the tray")
 
     icon = pystray.Icon(APP, make_icon_image(), f"{APP}: waiting for phone", build_menu())
+    log.info("showing tray icon")
     icon.run(setup=on_ready)
+    log.info("quit from tray")
 
 
 if __name__ == "__main__":

@@ -71,8 +71,14 @@ jobs:
         shell: pwsh
         run: |
           $p = Start-Process dist\ClipSend.exe -PassThru
-          Start-Sleep -Seconds 12
-          $ok = Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep -Seconds 1
+            if (Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet -WarningAction SilentlyContinue) { $ok = $true; break }
+            if ($p.HasExited) { "exe exited with code $($p.ExitCode)"; break }
+          }
+          "--- windows.log ---"
+          Get-Content "$env:USERPROFILE\.config\clipsend\windows.log" -ErrorAction SilentlyContinue
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           if ($ok) { "ClipSend.exe is listening on 8765" } else { "ClipSend.exe did not open port 8765"; exit 1 }
 

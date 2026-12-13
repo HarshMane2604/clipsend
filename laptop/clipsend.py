@@ -76,7 +76,23 @@ def read_clipboard(selection: str = "clipboard") -> str:
 
 
 def notify(msg: str) -> None:
-    subprocess.run(["notify-send", "-t", "1500", "clipsend", msg], check=False)
+    """Desktop notification. The Windows app replaces this with a tray balloon."""
+    try:
+        subprocess.run(["notify-send", "-t", "1500", "clipsend", msg], check=False)
+    except FileNotFoundError:
+        pass
+
+
+# The Windows tray app sets this to update its status. Called with the number of phones.
+on_phones_changed = None
+
+
+def _phones_changed(count: int) -> None:
+    if on_phones_changed:
+        try:
+            on_phones_changed(count)
+        except Exception:
+            pass
 
 
 async def announce(token: str) -> None:
@@ -140,12 +156,14 @@ async def serve() -> None:
             await ws.close(code=4001, reason="bad key")
             return
         phones.add(ws)
+        _phones_changed(len(phones))
         print(f"📱 Phone connected ({len(phones)})")
         notify("📱 Phone connected")
         try:
             await ws.wait_closed()
         finally:
             phones.discard(ws)
+            _phones_changed(len(phones))
             print("📱 Phone disconnected")
 
     async def local_handler(reader, writer):
@@ -177,7 +195,7 @@ async def serve() -> None:
 
     # Show the QR only in a real terminal. As a background service the output goes to
     # the system log, and the token shouldn't end up there. Use `clipsend pair` instead.
-    if sys.stdout.isatty():
+    if sys.stdout is not None and sys.stdout.isatty():
         url = f"ws://{lan_ip()}:{PHONE_PORT}/?t={token}"
         qr = qrcode.QRCode(border=1)
         qr.add_data(url)
@@ -233,7 +251,10 @@ def pair() -> None:
     PAIR_PAGE.parent.mkdir(parents=True, exist_ok=True)
     PAIR_PAGE.write_text(page)
     PAIR_PAGE.chmod(0o600)
-    subprocess.Popen(["xdg-open", str(PAIR_PAGE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if sys.platform == "win32":
+        os.startfile(PAIR_PAGE)  # noqa: opens in the default browser
+    else:
+        subprocess.Popen(["xdg-open", str(PAIR_PAGE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ------------------------------------------------------------------ send ----
@@ -247,14 +268,18 @@ def send(clipboard_only: bool = False) -> None:
     if not text:
         notify("Nothing selected or copied")
         return
+    notify(send_text(text))
+
+
+def send_text(text: str) -> str:
+    """Hand text to the running server, which encrypts it and sends it to the phone."""
     try:
         with socket.create_connection(("127.0.0.1", LOCAL_PORT), timeout=2) as s:
             s.sendall(text.encode())
             s.shutdown(socket.SHUT_WR)
-            reply = s.recv(128).decode(errors="ignore").strip()
+            return s.recv(128).decode(errors="ignore").strip()
     except OSError:
-        reply = "Server not running. Start: clipsend.py serve"
-    notify(reply)
+        return "ClipSend isn't running"
 
 
 if __name__ == "__main__":

@@ -1,0 +1,102 @@
+name: Build apps
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Use the fixed signing key (so updates install over the old app)
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > app/ci-debug.keystore; fi
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - run: cp app/build/outputs/apk/debug/app-debug.apk clipsend.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipsend-apk
+          path: android/clipsend.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install websockets qrcode cryptography pystray pillow pywin32 pyinstaller
+
+      - name: Test the encrypted server on Windows
+        run: python laptop/tests/smoke_test.py
+
+      - name: Test clipboard save and restore
+        run: python laptop/tests/windows_clipboard_test.py
+
+      - name: Build ClipSend.exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name ClipSend
+          --paths laptop
+          --hidden-import qrcode.image.svg
+          --hidden-import websockets.asyncio.server
+          --hidden-import pystray._win32
+          laptop/windows/clipsend_win.py
+
+      - name: Check the exe starts and listens for the phone
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\ClipSend.exe -PassThru
+          Start-Sleep -Seconds 12
+          $ok = Test-NetConnection 127.0.0.1 -Port 8765 -InformationLevel Quiet
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if ($ok) { "ClipSend.exe is listening on 8765" } else { "ClipSend.exe did not open port 8765"; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipsend-exe
+          path: dist/ClipSend.exe
+
+  release:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Publish both apps to the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --repo "$REPO" --yes --cleanup-tag || true
+          gh release create latest clipsend.apk ClipSend.exe --repo "$REPO" \
+            --target "$GITHUB_SHA" --prerelease --title "Latest build" \
+            --notes "Built from ${GITHUB_SHA::7}. Phone: clipsend.apk. Windows (beta): ClipSend.exe. Linux: see README."

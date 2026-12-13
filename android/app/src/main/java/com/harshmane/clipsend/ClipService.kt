@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -24,7 +25,14 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
 
 /**
  * Keeps one WebSocket open to the laptop and copies every message to the clipboard.
@@ -43,6 +51,7 @@ class ClipService : Service() {
         private const val ID_STATUS = 1
         private const val ID_LINK = 2
         private const val BAD_TOKEN = 4001
+        private const val BEACON_PORT = 8767
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -54,6 +63,9 @@ class ClipService : Service() {
 
     private var socket: WebSocket? = null
     private var connected = false
+    private var connecting = false
+    private var beaconSocket: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var stopping = false
     private var retryDelayMs = 2_000L
     private val reconnect = Runnable { connect() }
@@ -71,6 +83,7 @@ class ClipService : Service() {
         super.onCreate()
         createChannels()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
+        startBeaconListener()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,6 +106,7 @@ class ClipService : Service() {
         stopping = true
         main.removeCallbacks(reconnect)
         socket?.close(1000, "bye")
+        stopBeaconListener()
         runCatching {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
         }
@@ -106,6 +120,7 @@ class ClipService : Service() {
         val url = prefs().getString(KEY_URL, null)
         if (url == null) { shutdown("Scan the QR code first"); return }
         socket?.cancel()
+        connecting = true
         setStatus("Connecting to laptop…")
         socket = client.newWebSocket(Request.Builder().url(url).build(), Listener())
     }
@@ -121,6 +136,7 @@ class ClipService : Service() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             main.post {
                 connected = true
+                connecting = false
                 retryDelayMs = 2_000L
                 setStatus("Connected to laptop")
             }
@@ -134,6 +150,7 @@ class ClipService : Service() {
             webSocket.close(code, null)
             main.post {
                 connected = false
+                connecting = false
                 if (code == BAD_TOKEN) shutdown("Laptop changed its key. Scan the QR again.")
                 else { setStatus("Laptop disconnected, retrying…"); scheduleReconnect() }
             }
@@ -143,11 +160,83 @@ class ClipService : Service() {
             main.post {
                 if (webSocket != socket) return@post   // an old socket we already replaced
                 connected = false
+                connecting = false
                 setStatus("Can't reach laptop, retrying…")
                 scheduleReconnect()
             }
         }
     }
+
+    // ------------------------------------------------------- address beacon --
+
+    /**
+     * The laptop broadcasts its current address every 2 s, signed with the token.
+     * If the address changed (Wi-Fi or hotspot reconnected), switch to it and reconnect.
+     */
+    private fun startBeaconListener() {
+        multicastLock = getSystemService(WifiManager::class.java)
+            .createMulticastLock("clipsend-beacon")
+            .apply { setReferenceCounted(false); acquire() }   // lets broadcasts through when the screen is off
+        thread(isDaemon = true, name = "clipsend-beacon") {
+            val sock = runCatching {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(BEACON_PORT))
+                }
+            }.getOrNull() ?: return@thread
+            beaconSocket = sock
+            val buf = ByteArray(1024)
+            while (!sock.isClosed) {
+                val packet = DatagramPacket(buf, buf.size)
+                try { sock.receive(packet) } catch (e: Exception) { break }
+                val found = verifyBeacon(String(packet.data, 0, packet.length)) ?: continue
+                main.post { onBeacon(found.first, found.second) }
+            }
+        }
+    }
+
+    private fun stopBeaconListener() {
+        beaconSocket?.close()
+        beaconSocket = null
+        runCatching { multicastLock?.release() }
+        multicastLock = null
+    }
+
+    /** Returns (ip, port) only if the beacon was signed with our token. */
+    private fun verifyBeacon(raw: String): Pair<String, Int>? {
+        val token = savedUri()?.getQueryParameter("t") ?: return null
+        return try {
+            val outer = JSONObject(raw)
+            val payload = outer.getString("p")
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(token.toByteArray(), "HmacSHA256"))
+            val expected = mac.doFinal(payload.toByteArray()).joinToString("") { "%02x".format(it) }
+            val signed = MessageDigest.isEqual(expected.toByteArray(), outer.getString("s").toByteArray())
+            val p = JSONObject(payload)
+            if (signed && p.optString("app") == "clipsend") p.getString("ip") to p.getInt("port") else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun onBeacon(ip: String, port: Int) {
+        if (stopping) return
+        val uri = savedUri() ?: return
+        if (uri.host != ip || uri.port != port) {
+            val token = uri.getQueryParameter("t") ?: return
+            prefs().edit().putString(KEY_URL, "ws://$ip:$port/?t=$token").apply()
+            setStatus("Laptop moved to $ip, reconnecting…")
+            retryDelayMs = 2_000L
+            connect()
+        } else if (!connected && !connecting) {
+            // Same address, and the laptop is clearly back: don't wait for the retry timer.
+            retryDelayMs = 2_000L
+            connect()
+        }
+    }
+
+    private fun savedUri(): Uri? = prefs().getString(KEY_URL, null)?.let { Uri.parse(it) }
 
     // --------------------------------------------------------------- messages --
 
@@ -186,9 +275,11 @@ class ClipService : Service() {
     private fun shutdown(status: String) {
         stopping = true
         connected = false
+        connecting = false
         main.removeCallbacks(reconnect)
         socket?.close(1000, "bye")
         socket = null
+        stopBeaconListener()
         saveStatus(status)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

@@ -7,6 +7,8 @@ Usage:
   clipsend.py send --clipboard   # shortcut: sends what you copied with Ctrl+C or "Copy link"
 """
 import asyncio
+import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -17,6 +19,7 @@ from pathlib import Path
 
 PHONE_PORT = 8765          # phone connects here over Wi-Fi
 LOCAL_PORT = 8766          # the shortcut talks to the server here (this laptop only)
+BEACON_PORT = 8767         # laptop announces its current address here (UDP broadcast)
 TOKEN_FILE = Path.home() / ".config" / "clipsend" / "token"
 URL_RE = re.compile(r"^https?://\S+$")
 MAX_LEN = 100_000          # characters; about 25 pages of text
@@ -64,6 +67,31 @@ def read_clipboard(selection: str = "clipboard") -> str:
 
 def notify(msg: str) -> None:
     subprocess.run(["notify-send", "-t", "1500", "clipsend", msg], check=False)
+
+
+async def announce(token: str) -> None:
+    """Broadcast this laptop's current address every 2 s, signed with the token.
+
+    If Wi-Fi or the hotspot reconnects and the laptop gets a new address, the phone
+    hears this, checks the signature, and reconnects without a new QR scan.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    last_ip = None
+    while True:
+        try:
+            ip = lan_ip()
+            if last_ip and ip != last_ip:
+                print(f"🌐 Laptop address changed to {ip}. The phone will find it by itself.")
+            last_ip = ip
+            payload = json.dumps({"app": "clipsend", "ip": ip, "port": PHONE_PORT},
+                                 separators=(",", ":"))
+            sig = hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()
+            sock.sendto(json.dumps({"p": payload, "s": sig}).encode(),
+                        ("255.255.255.255", BEACON_PORT))
+        except OSError:
+            pass  # no network right now (e.g. hotspot reconnecting); try again shortly
+        await asyncio.sleep(2)
 
 
 # ---------------------------------------------------------------- server ----
@@ -124,7 +152,7 @@ async def serve() -> None:
     local = await asyncio.start_server(local_handler, "127.0.0.1", LOCAL_PORT)
     async with ws_serve(phone_handler, "0.0.0.0", PHONE_PORT), local:
         print("Ready. Copy any text or link and press your shortcut. Ctrl+C to stop.")
-        await asyncio.Future()
+        await announce(token)
 
 
 # ------------------------------------------------------------------ send ----

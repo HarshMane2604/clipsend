@@ -207,14 +207,20 @@ def autostart_enabled() -> bool:
 
 
 def set_autostart(on: bool) -> None:
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if on:
-            winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, _exe_command())
-        else:
-            try:
-                winreg.DeleteValue(k, APP)
-            except OSError:
-                pass
+    """Never fatal: if Windows refuses, ClipSend still runs, it just won't start at login."""
+    try:
+        # CreateKeyEx also opens the key, and creates it on a fresh profile where it's missing.
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, _exe_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP)
+                except OSError:
+                    pass
+    except OSError:
+        log.exception("could not change 'Start with Windows'")
+        notify("Couldn't change 'Start with Windows'. ClipSend still works.")
 
 
 # --------------------------------------------------------------------- tray --

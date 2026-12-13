@@ -24,19 +24,20 @@ Early prototype. Linux (GNOME on Wayland) to Android only.
 ## Laptop setup (Ubuntu)
 
 ```bash
-sudo apt install wl-clipboard xclip libnotify-bin python3-venv
-mkdir -p ~/clipsend && cd ~/clipsend
-python3 -m venv .venv
-.venv/bin/pip install websockets qrcode cryptography
-.venv/bin/python laptop/clipsend.py serve
+git clone https://github.com/HarshMane2604/clipsend.git
+cd clipsend/laptop
+./install.sh
 ```
 
-Then add custom keyboard shortcuts in Settings:
+That's it. ClipSend now runs in the background and starts at every login, with no terminal needed.
 
-| Shortcut | Command | Sends |
-|---|---|---|
-| Ctrl+Alt+C | `~/clipsend/.venv/bin/python ~/clipsend/laptop/clipsend.py send` | Highlighted text |
-| Ctrl+Alt+X | `~/clipsend/.venv/bin/python ~/clipsend/laptop/clipsend.py send --clipboard` | What you copied |
+| Shortcut | Sends |
+|---|---|
+| Ctrl+Alt+C | The text you've highlighted |
+| Ctrl+Alt+X | What you copied with Ctrl+C or a "Copy link" button |
+
+To pair a phone later, open **ClipSend** from the app menu (or run `clipsend pair`).
+To update, `git pull` and run `./install.sh` again. To remove it, run `./uninstall.sh`.
 
 ## Phone
 

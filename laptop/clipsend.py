@@ -5,6 +5,7 @@ Usage:
   clipsend.py serve              # run in a terminal; shows a QR for the phone
   clipsend.py send               # shortcut: sends the SELECTED text (falls back to the clipboard)
   clipsend.py send --clipboard   # shortcut: sends what you copied with Ctrl+C or "Copy link"
+  clipsend.py pair               # opens a page with the QR code to pair your phone
 """
 import asyncio
 import base64
@@ -140,6 +141,7 @@ async def serve() -> None:
             return
         phones.add(ws)
         print(f"📱 Phone connected ({len(phones)})")
+        notify("📱 Phone connected")
         try:
             await ws.wait_closed()
         finally:
@@ -173,17 +175,65 @@ async def serve() -> None:
         await writer.drain()
         writer.close()
 
-    url = f"ws://{lan_ip()}:{PHONE_PORT}/?t={token}"
-    qr = qrcode.QRCode(border=1)
-    qr.add_data(url)
-    qr.make()
-    qr.print_ascii(invert=True)
-    print(f"\nPhone address:\n{url}\n")
+    # Show the QR only in a real terminal. As a background service the output goes to
+    # the system log, and the token shouldn't end up there. Use `clipsend pair` instead.
+    if sys.stdout.isatty():
+        url = f"ws://{lan_ip()}:{PHONE_PORT}/?t={token}"
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(url)
+        qr.make()
+        qr.print_ascii(invert=True)
+        print(f"\nPhone address:\n{url}\n")
 
     local = await asyncio.start_server(local_handler, "127.0.0.1", LOCAL_PORT)
     async with ws_serve(phone_handler, "0.0.0.0", PHONE_PORT), local:
         print("Ready (encrypted). Copy any text or link and press your shortcut. Ctrl+C to stop.")
         await announce(token)
+
+
+# ------------------------------------------------------------------ pair ----
+
+PAIR_PAGE = Path.home() / ".local" / "share" / "clipsend" / "pair.html"
+
+
+def pair() -> None:
+    """Open a page with the pairing QR code in the default browser."""
+    import html
+    import qrcode
+    import qrcode.image.svg
+
+    try:
+        ip = lan_ip()
+    except OSError:
+        notify("Connect to Wi-Fi first, then open ClipSend again")
+        return
+    url = f"ws://{ip}:{PHONE_PORT}/?t={get_token()}"
+    svg = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, box_size=12, border=2)
+    svg_text = svg.to_string(encoding="unicode")
+
+    page = f"""<!doctype html><html><head><meta charset="utf-8"><title>ClipSend: pair your phone</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; background:#f5efe6; color:#2b211a;
+         display:flex; flex-direction:column; align-items:center; padding:40px 20px; margin:0; }}
+  .card {{ background:#fff; border-radius:20px; padding:28px; box-shadow:0 4px 24px #0001; text-align:center; }}
+  .card svg {{ width:300px; height:300px; }}
+  h1 {{ margin:0 0 6px; font-size:26px; }} p {{ margin:6px 0; color:#6b5a4a; }}
+  ol {{ text-align:left; max-width:420px; line-height:1.7; }}
+  .ip {{ font-family: ui-monospace, monospace; font-size:13px; color:#9a8572; }}
+</style></head><body>
+<h1>Pair your phone</h1><p>Open the ClipSend app and tap <b>Scan laptop QR</b>.</p>
+<div class="card">{svg_text}<p class="ip">Laptop address: {html.escape(ip)}</p></div>
+<ol>
+  <li>Phone and laptop on the same Wi-Fi (or laptop on your phone's hotspot).</li>
+  <li>Select text, press <b>Ctrl+Alt+C</b>. It lands on your phone.</li>
+  <li><b>Ctrl+Alt+X</b> sends what you copied with Ctrl+C or "Copy link".</li>
+</ol>
+<p>Keep this QR private: it's the key to your clipboard. You can close this page after pairing.</p>
+</body></html>"""
+    PAIR_PAGE.parent.mkdir(parents=True, exist_ok=True)
+    PAIR_PAGE.write_text(page)
+    PAIR_PAGE.chmod(0o600)
+    subprocess.Popen(["xdg-open", str(PAIR_PAGE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ------------------------------------------------------------------ send ----
@@ -214,6 +264,8 @@ if __name__ == "__main__":
             asyncio.run(serve())
         except KeyboardInterrupt:
             print("\nStopped.")
+    elif cmd == "pair":
+        pair()
     elif cmd == "send":
         send(clipboard_only="--clipboard" in sys.argv[2:])
     else:

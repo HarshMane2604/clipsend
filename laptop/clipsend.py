@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""clipsend - Stage 1: send copied text and links from Ubuntu (GNOME/Wayland) to your phone.
+"""clipsend: send copied text and links from Ubuntu (GNOME/Wayland) to your phone, encrypted.
 
 Usage:
   clipsend.py serve              # run in a terminal; shows a QR for the phone
@@ -7,9 +7,11 @@ Usage:
   clipsend.py send --clipboard   # shortcut: sends what you copied with Ctrl+C or "Copy link"
 """
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import socket
@@ -34,6 +36,13 @@ def get_token() -> str:
     TOKEN_FILE.write_text(token)
     TOKEN_FILE.chmod(0o600)
     return token
+
+
+def derive_keys(token: str) -> tuple[bytes, bytes]:
+    """Two separate keys from the pairing token: one to encrypt, one to prove identity."""
+    enc = hmac.new(token.encode(), b"clipsend-v2 encryption", hashlib.sha256).digest()
+    auth = hmac.new(token.encode(), b"clipsend-v2 auth", hashlib.sha256).digest()
+    return enc, auth
 
 
 def lan_ip() -> str:
@@ -100,12 +109,34 @@ async def serve() -> None:
     import qrcode
     from websockets.asyncio.server import serve as ws_serve
 
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
     token = get_token()
+    enc_key, auth_key = derive_keys(token)
+    aes = AESGCM(enc_key)
     phones = set()
 
+    def seal(obj: dict) -> str:
+        """Encrypt a message with AES-256-GCM. A fresh random nonce every time."""
+        nonce = os.urandom(12)
+        ct = aes.encrypt(nonce, json.dumps(obj).encode(), None)
+        return json.dumps({"type": "sealed",
+                           "n": base64.b64encode(nonce).decode(),
+                           "c": base64.b64encode(ct).decode()})
+
     async def phone_handler(ws):
-        if not secrets.compare_digest(ws.request.path, f"/?t={token}"):
-            await ws.close(code=4001, reason="bad token")
+        # Challenge-response: the phone proves it has the token without ever sending it.
+        challenge = secrets.token_hex(16)
+        await ws.send(json.dumps({"type": "hello", "v": 2, "challenge": challenge}))
+        try:
+            reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            answer = str(reply.get("auth", ""))
+        except Exception:
+            answer = ""
+        expected = hmac.new(auth_key, challenge.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(answer, expected):
+            print("🚫 Rejected a device that doesn't have the key (old app or wrong QR?)")
+            await ws.close(code=4001, reason="bad key")
             return
         phones.add(ws)
         print(f"📱 Phone connected ({len(phones)})")
@@ -130,7 +161,7 @@ async def serve() -> None:
                 # Show only a short preview, so passwords or OTPs never fill the screen.
                 preview = text.replace("\n", " ")[:12]
                 print(f"📝 Text, {len(text):,} chars: {preview}…")
-            msg = json.dumps({"type": "link" if is_link else "text", "text": text})
+            msg = seal({"type": "link" if is_link else "text", "text": text})
             for ws in list(phones):
                 try:
                     await ws.send(msg)
@@ -151,7 +182,7 @@ async def serve() -> None:
 
     local = await asyncio.start_server(local_handler, "127.0.0.1", LOCAL_PORT)
     async with ws_serve(phone_handler, "0.0.0.0", PHONE_PORT), local:
-        print("Ready. Copy any text or link and press your shortcut. Ctrl+C to stop.")
+        print("Ready (encrypted). Copy any text or link and press your shortcut. Ctrl+C to stop.")
         await announce(token)
 
 

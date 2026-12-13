@@ -30,7 +30,10 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.Base64
+import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
@@ -122,7 +125,9 @@ class ClipService : Service() {
         socket?.cancel()
         connecting = true
         setStatus("Connecting to laptop…")
-        socket = client.newWebSocket(Request.Builder().url(url).build(), Listener())
+        // The token stays on the phone: connect to the bare address, then answer the challenge.
+        val bare = Uri.parse(url).buildUpon().clearQuery().build().toString()
+        socket = client.newWebSocket(Request.Builder().url(bare).build(), Listener())
     }
 
     private fun scheduleReconnect() {
@@ -138,12 +143,25 @@ class ClipService : Service() {
                 connected = true
                 connecting = false
                 retryDelayMs = 2_000L
-                setStatus("Connected to laptop")
+                setStatus("Connected, checking key…")
             }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            main.post { handleMessage(text) }
+            val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
+            when (msg.optString("type")) {
+                "hello" -> {
+                    // Prove we hold the token without sending it.
+                    val keys = keys() ?: return
+                    val answer = hex(hmac(keys.second, msg.optString("challenge").toByteArray()))
+                    webSocket.send(JSONObject().put("type", "auth").put("auth", answer).toString())
+                    main.post { setStatus("Connected to laptop 🔒") }
+                }
+                "sealed" -> {
+                    val plain = decrypt(msg) ?: return   // tampered or wrong key: ignore
+                    main.post { handleMessage(plain) }
+                }
+            }
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -151,7 +169,7 @@ class ClipService : Service() {
             main.post {
                 connected = false
                 connecting = false
-                if (code == BAD_TOKEN) shutdown("Laptop changed its key. Scan the QR again.")
+                if (code == BAD_TOKEN) shutdown("Laptop didn't accept this key. Update both sides, or scan the QR again.")
                 else { setStatus("Laptop disconnected, retrying…"); scheduleReconnect() }
             }
         }
@@ -237,6 +255,31 @@ class ClipService : Service() {
     }
 
     private fun savedUri(): Uri? = prefs().getString(KEY_URL, null)?.let { Uri.parse(it) }
+
+    // ---------------------------------------------------------------- crypto --
+
+    /** (encryption key, auth key), both derived from the token in the QR. */
+    private fun keys(): Pair<ByteArray, ByteArray>? {
+        val token = savedUri()?.getQueryParameter("t")?.toByteArray() ?: return null
+        return hmac(token, "clipsend-v2 encryption".toByteArray()) to
+            hmac(token, "clipsend-v2 auth".toByteArray())
+    }
+
+    /** AES-256-GCM. Returns null if the message was altered or used another key. */
+    private fun decrypt(msg: JSONObject): String? = try {
+        val nonce = Base64.getDecoder().decode(msg.getString("n"))
+        val data = Base64.getDecoder().decode(msg.getString("c"))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keys()!!.first, "AES"), GCMParameterSpec(128, nonce))
+        String(cipher.doFinal(data), Charsets.UTF_8)
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun hmac(key: ByteArray, data: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
+
+    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
     // --------------------------------------------------------------- messages --
 

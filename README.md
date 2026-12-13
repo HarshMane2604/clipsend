@@ -17,7 +17,9 @@ select text -> Ctrl+Alt+C -> server  ==WebSocket over Wi-Fi==>  clipboard + toas
 
 ## Status
 
-Early prototype. Linux (GNOME on Wayland) to Android only. Not encrypted yet, so don't send passwords.
+Early prototype. Linux (GNOME on Wayland) to Android only.
+
+**Security:** the token in the QR never crosses the network. The phone proves it has it by answering a random challenge (HMAC-SHA256), and every message is encrypted with AES-256-GCM using a key derived from the token. Works only between devices on the same network.
 
 ## Laptop setup (Ubuntu)
 
@@ -25,16 +27,16 @@ Early prototype. Linux (GNOME on Wayland) to Android only. Not encrypted yet, so
 sudo apt install wl-clipboard xclip libnotify-bin python3-venv
 mkdir -p ~/clipsend && cd ~/clipsend
 python3 -m venv .venv
-.venv/bin/pip install websockets qrcode
-.venv/bin/python clipsend.py serve
+.venv/bin/pip install websockets qrcode cryptography
+.venv/bin/python laptop/clipsend.py serve
 ```
 
 Then add custom keyboard shortcuts in Settings:
 
 | Shortcut | Command | Sends |
 |---|---|---|
-| Ctrl+Alt+C | `~/clipsend/.venv/bin/python ~/clipsend/clipsend.py send` | Highlighted text |
-| Ctrl+Alt+X | `~/clipsend/.venv/bin/python ~/clipsend/clipsend.py send --clipboard` | What you copied |
+| Ctrl+Alt+C | `~/clipsend/.venv/bin/python ~/clipsend/laptop/clipsend.py send` | Highlighted text |
+| Ctrl+Alt+X | `~/clipsend/.venv/bin/python ~/clipsend/laptop/clipsend.py send --clipboard` | What you copied |
 
 ## Phone
 
